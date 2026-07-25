@@ -3,8 +3,8 @@ package imapserver
 import (
 	"fmt"
 
-	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/internal/imapwire"
+	"github.com/mailnite/go-imap/v2"
+	"github.com/mailnite/go-imap/v2/internal/imapwire"
 )
 
 func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) error {
@@ -66,6 +66,19 @@ func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) er
 	if data.List != nil {
 		if err := c.writeList(data.List); err != nil {
 			return err
+		}
+	}
+	// mailnite fork (upstream PR #752): CONDSTORE-enabled sessions learn the
+	// mailbox's highest mod-sequence (or NOMODSEQ) from SELECT/EXAMINE.
+	if c.enabled.Has(imap.CapCondStore) {
+		if data.HighestModSeq > 0 {
+			if err := c.writeHighestModSeq(data.HighestModSeq); err != nil {
+				return err
+			}
+		} else {
+			if err := c.writeNoModSeq(); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -170,5 +183,23 @@ func (c *Conn) writePermanentFlags(flags []imap.Flag) error {
 		enc.Flag(flags[i])
 	}).Special(']')
 	enc.SP().Text("Permanent flags")
+	return enc.CRLF()
+}
+
+func (c *Conn) writeHighestModSeq(highestModSeq uint64) error {
+	enc := newResponseEncoder(c)
+	defer enc.end()
+	enc.Atom("*").SP().Atom("OK").SP()
+	enc.Special('[').Atom("HIGHESTMODSEQ").SP().ModSeq(highestModSeq).Special(']')
+	enc.SP().Text("Highest modification sequence")
+	return enc.CRLF()
+}
+
+func (c *Conn) writeNoModSeq() error {
+	enc := newResponseEncoder(c)
+	defer enc.end()
+	enc.Atom("*").SP().Atom("OK").SP()
+	enc.Special('[').Atom("NOMODSEQ").Special(']')
+	enc.SP().Text("Mailbox does not support modification sequences")
 	return enc.CRLF()
 }

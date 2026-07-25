@@ -6,8 +6,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/mailnite/go-imap/v2"
+	"github.com/mailnite/go-imap/v2/imapserver"
 )
 
 const mailboxDelim rune = '/'

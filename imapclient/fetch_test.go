@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/emersion/go-imap/v2"
+	"github.com/mailnite/go-imap/v2"
 )
 
 func TestFetch(t *testing.T) {

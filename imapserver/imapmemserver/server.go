@@ -4,7 +4,7 @@ package imapmemserver
 import (
 	"sync"
 
-	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/mailnite/go-imap/v2/imapserver"
 )
 
 // Server is a server instance.

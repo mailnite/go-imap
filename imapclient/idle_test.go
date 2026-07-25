@@ -3,7 +3,7 @@ package imapclient_test
 import (
 	"testing"
 
-	"github.com/emersion/go-imap/v2"
+	"github.com/mailnite/go-imap/v2"
 )
 
 func TestIdle(t *testing.T) {
