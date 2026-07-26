@@ -79,6 +79,12 @@ func (c *Conn) handleSearch(tag string, dec *imapwire.Decoder, numKind NumKind) 
 	if !options.ReturnMin && !options.ReturnMax && !options.ReturnAll && !options.ReturnCount {
 		options.ReturnAll = true
 	}
+	// RFC 7162 §3.1.5: a search referencing MODSEQ must carry the highest
+	// mod-sequence of the matched set in the extended response — tell the
+	// session it has to compute the value.
+	if containsModSeq(&criteria) {
+		options.ReturnModSeq = true
+	}
 
 	data, err := c.session.Search(numKind, &criteria, &options)
 	if err != nil {
@@ -117,7 +123,35 @@ func (c *Conn) writeESearch(tag string, data *imap.SearchData, options *imap.Sea
 	if options.ReturnCount {
 		enc.SP().Atom("COUNT").SP().Number(data.Count)
 	}
+	// RFC 7162 §3.1.5: the MODSEQ item of an ESEARCH response is the highest
+	// mod-sequence across the matched messages.
+	if options.ReturnModSeq && data.ModSeq != 0 {
+		enc.SP().Atom("MODSEQ").SP().ModSeq(data.ModSeq)
+	}
 	return enc.CRLF()
+}
+
+// containsModSeq reports whether any branch of the criteria tree has a MODSEQ
+// key — used to set ReturnModSeq when the client referenced MODSEQ without an
+// explicit return option.
+func containsModSeq(c *imap.SearchCriteria) bool {
+	if c == nil {
+		return false
+	}
+	if c.ModSeq != nil {
+		return true
+	}
+	for i := range c.Not {
+		if containsModSeq(&c.Not[i]) {
+			return true
+		}
+	}
+	for i := range c.Or {
+		if containsModSeq(&c.Or[i][0]) || containsModSeq(&c.Or[i][1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func isNumSetEmpty(numSet imap.NumSet) bool {
@@ -302,6 +336,28 @@ func readSearchKeyWithAtom(criteria *imap.SearchCriteria, dec *imapwire.Decoder,
 		case "SMALLER":
 			criteria.And(&imap.SearchCriteria{Smaller: n})
 		}
+	case "MODSEQ":
+		// RFC 7162 §3.1.5: "MODSEQ" [SP entry-name SP entry-type] SP value.
+		// Both the bare and the extended per-entry forms are accepted,
+		// surfaced on criteria.ModSeq for the session to interpret.
+		if !dec.ExpectSP() {
+			return dec.Err()
+		}
+		mq := &imap.SearchCriteriaModSeq{}
+		if dec.Quoted(&mq.MetadataName) {
+			if !dec.ExpectSP() {
+				return dec.Err()
+			}
+			var attr string
+			if !dec.ExpectAtom(&attr) || !dec.ExpectSP() {
+				return dec.Err()
+			}
+			mq.MetadataType = imap.SearchCriteriaMetadataType(strings.ToLower(attr))
+		}
+		if !dec.ExpectModSeq(&mq.ModSeq) {
+			return dec.Err()
+		}
+		criteria.ModSeq = mq
 	case "NOT":
 		if !dec.ExpectSP() {
 			return dec.Err()

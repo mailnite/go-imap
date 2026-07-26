@@ -1,6 +1,8 @@
 package imapclient
 
 import (
+	"strings"
+
 	"github.com/mailnite/go-imap/v2"
 )
 
@@ -46,7 +48,8 @@ func (c *Client) handleExpunge(seqNum uint32) error {
 // to defer a call to FetchCommand.Close.
 type ExpungeCommand struct {
 	commandBase
-	seqNums chan uint32
+	seqNums  chan uint32
+	vanished imap.UIDSet // populated when the server used QRESYNC's VANISHED
 }
 
 // Next advances to the next expunged message sequence number.
@@ -81,4 +84,56 @@ func (cmd *ExpungeCommand) Collect() ([]uint32, error) {
 		l = append(l, seqNum)
 	}
 	return l, cmd.Close()
+}
+
+// handleVanished parses a "* VANISHED [(EARLIER)] <uids>" response from a
+// QRESYNC-enabled server (RFC 7162 §3.2.9/§3.2.10). EARLIER variants belong
+// to a pending SELECT (QRESYNC resync pre-roll) or UID FETCH (… VANISHED)
+// command; the live form surfaces through the pending ExpungeCommand's
+// VanishedUIDs, or — with no such command in flight — as one unilateral
+// Expunge(0) notification per line (VANISHED carries UIDs, not seqnums, so
+// there is no sequence number to report).
+func (c *Client) handleVanished() error {
+	if !c.dec.ExpectSP() {
+		return c.dec.Err()
+	}
+	earlier := false
+	if c.dec.Special('(') {
+		var name string
+		if !c.dec.ExpectAtom(&name) || !c.dec.ExpectSpecial(')') || !c.dec.ExpectSP() {
+			return c.dec.Err()
+		}
+		earlier = strings.EqualFold(name, "EARLIER")
+	}
+	var uids imap.UIDSet
+	if !c.dec.ExpectUIDSet(&uids) {
+		return c.dec.Err()
+	}
+
+	if earlier {
+		if selCmd := findPendingCmdByType[*SelectCommand](c); selCmd != nil {
+			selCmd.data.Vanished = append(selCmd.data.Vanished, uids...)
+			return nil
+		}
+		if fetchCmd := findPendingCmdByType[*FetchCommand](c); fetchCmd != nil {
+			fetchCmd.vanished = append(fetchCmd.vanished, uids...)
+			return nil
+		}
+		return nil
+	}
+	if cmd := findPendingCmdByType[*ExpungeCommand](c); cmd != nil {
+		cmd.vanished = append(cmd.vanished, uids...)
+		return nil
+	}
+	if handler := c.options.unilateralDataHandler().Expunge; handler != nil {
+		handler(0)
+	}
+	return nil
+}
+
+// VanishedUIDs returns the UIDs reported via VANISHED responses — non-empty
+// only when the server has QRESYNC enabled for this session. Available after
+// the command completes.
+func (cmd *ExpungeCommand) VanishedUIDs() imap.UIDSet {
+	return cmd.vanished
 }

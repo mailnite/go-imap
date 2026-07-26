@@ -75,12 +75,28 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 		}
 	}
 
+	// Optional fetch-modifiers, RFC 7162 §3.1.4:
+	//   fetch-modifiers = SP "(" fetch-modifier *(SP fetch-modifier) ")"
+	if dec.SP() {
+		if err := readFetchModifiers(dec, &options); err != nil {
+			return err
+		}
+	}
+
 	if !dec.ExpectCRLF() {
 		return dec.Err()
 	}
 
 	if err := c.checkState(imap.ConnStateSelected); err != nil {
 		return err
+	}
+
+	// RFC 7162 §3.2.10: VANISHED only operates on UIDs.
+	if options.Vanished && numKind != NumKindUID {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeBad,
+			Text: "VANISHED FETCH modifier requires UID FETCH",
+		}
 	}
 
 	if numKind == NumKindUID {
@@ -90,6 +106,42 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 	w := &FetchWriter{conn: c, options: writerOptions}
 	if err := c.session.Fetch(w, numSet, &options); err != nil {
 		return err
+	}
+	return nil
+}
+
+// readFetchModifiers parses the optional parenthesised modifier list that
+// follows a FETCH item list, per RFC 7162. Supported: CHANGEDSINCE
+// (CONDSTORE) and VANISHED (QRESYNC).
+func readFetchModifiers(dec *imapwire.Decoder, options *imap.FetchOptions) error {
+	var sawChangedSince bool
+	err := dec.ExpectList(func() error {
+		var name string
+		if !dec.ExpectAtom(&name) {
+			return dec.Err()
+		}
+		switch strings.ToUpper(name) {
+		case "CHANGEDSINCE":
+			if !dec.ExpectSP() || !dec.ExpectModSeq(&options.ChangedSince) {
+				return dec.Err()
+			}
+			sawChangedSince = true
+		case "VANISHED":
+			// Bare keyword — no argument (RFC 7162 §3.2.10).
+			options.Vanished = true
+		default:
+			return newClientBugError("unknown FETCH modifier")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if options.Vanished && !sawChangedSince {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeBad,
+			Text: "VANISHED FETCH modifier requires CHANGEDSINCE",
+		}
 	}
 	return nil
 }
@@ -108,6 +160,10 @@ func handleFetchAtt(dec *imapwire.Decoder, attName string, options *imap.FetchOp
 		options.RFC822Size = true
 	case "UID":
 		options.UID = true
+	case "MODSEQ":
+		// RFC 7162 §3.1.4.1: the MODSEQ data item asks for the message's
+		// mod-sequence in the FETCH response (FetchResponseWriter.WriteModSeq).
+		options.ModSeq = true
 	case "RFC822": // equivalent to BODY[]
 		bs := &imap.FetchItemBodySection{}
 		writerOptions.obsolete[bs] = attName
@@ -337,6 +393,21 @@ func (cmd *FetchWriter) CreateMessage(seqNum uint32) *FetchResponseWriter {
 	return &FetchResponseWriter{enc: enc, options: cmd.options}
 }
 
+// WriteVanished emits one "* VANISHED (EARLIER) <uids>" line — the response
+// to UID FETCH … (CHANGEDSINCE n VANISHED) per RFC 7162 §3.2.10. Sessions
+// call it alongside the per-message CreateMessage calls.
+func (cmd *FetchWriter) WriteVanished(uids imap.UIDSet) error {
+	if cmd.conn == nil || len(uids) == 0 {
+		return nil
+	}
+	enc := newResponseEncoder(cmd.conn)
+	defer enc.end()
+	enc.Atom("*").SP().Atom("VANISHED").SP()
+	enc.Special('(').Atom("EARLIER").Special(')')
+	enc.SP().NumSet(uids)
+	return enc.CRLF()
+}
+
 // FetchResponseWriter writes a single FETCH response for a message.
 type FetchResponseWriter struct {
 	enc     *responseEncoder
@@ -364,6 +435,13 @@ func (w *FetchResponseWriter) WriteFlags(flags []imap.Flag) {
 	w.enc.Atom("FLAGS").SP().List(len(flags), func(i int) {
 		w.enc.Flag(flags[i])
 	})
+}
+
+// WriteModSeq writes the message's mod-sequence value (RFC 7162 §3.1.4.1),
+// parenthesised as the wire format requires: MODSEQ (12345).
+func (w *FetchResponseWriter) WriteModSeq(modSeq uint64) {
+	w.writeItemSep()
+	w.enc.Atom("MODSEQ").SP().Special('(').ModSeq(modSeq).Special(')')
 }
 
 // WriteRFC822Size writes the message's full size.

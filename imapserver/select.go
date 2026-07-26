@@ -2,6 +2,7 @@ package imapserver
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/mailnite/go-imap/v2"
 	"github.com/mailnite/go-imap/v2/internal/imapwire"
@@ -9,12 +10,32 @@ import (
 
 func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) error {
 	var mailbox string
-	if !dec.ExpectSP() || !dec.ExpectMailbox(&mailbox) || !dec.ExpectCRLF() {
+	if !dec.ExpectSP() || !dec.ExpectMailbox(&mailbox) {
+		return dec.Err()
+	}
+	options := imap.SelectOptions{ReadOnly: readOnly}
+	// Optional select-modifiers, RFC 7162 §3.1.8:
+	//   select-params = SP "(" select-param *(SP select-param) ")"
+	if dec.SP() {
+		if err := readSelectModifiers(dec, &options); err != nil {
+			return err
+		}
+	}
+	if !dec.ExpectCRLF() {
 		return dec.Err()
 	}
 
 	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
 		return err
+	}
+
+	// RFC 7162 §3.1.8: SELECT/EXAMINE (CONDSTORE) is a CONDSTORE-enabling
+	// command in its own right (Apple clients often use it without ENABLE);
+	// the QRESYNC parameter implies CONDSTORE semantics too.
+	if (options.CondStore || options.QResync != nil) && c.server.options.caps().Has(imap.CapCondStore) {
+		c.mutex.Lock()
+		c.enabled[imap.CapCondStore] = struct{}{}
+		c.mutex.Unlock()
 	}
 
 	if c.state == imap.ConnStateSelected {
@@ -32,7 +53,6 @@ func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) er
 		}
 	}
 
-	options := imap.SelectOptions{ReadOnly: readOnly}
 	data, err := c.session.Select(mailbox, &options)
 	if err != nil {
 		return err
@@ -63,22 +83,29 @@ func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) er
 	if err := c.writePermanentFlags(data.PermanentFlags); err != nil {
 		return err
 	}
-	if data.List != nil {
-		if err := c.writeList(data.List); err != nil {
+	// RFC 7162 §3.1.2.1: HIGHESTMODSEQ is reported as a response-text code
+	// on an untagged OK right after PERMANENTFLAGS — unconditionally when
+	// the mailbox has mod-sequences (that is how clients DISCOVER CONDSTORE
+	// support before enabling it); NOMODSEQ when it has none.
+	if data.HighestModSeq != 0 {
+		if err := c.writeHighestModSeq(data.HighestModSeq); err != nil {
+			return err
+		}
+	} else if c.enabled.Has(imap.CapCondStore) {
+		if err := c.writeNoModSeq(); err != nil {
 			return err
 		}
 	}
-	// mailnite fork (upstream PR #752): CONDSTORE-enabled sessions learn the
-	// mailbox's highest mod-sequence (or NOMODSEQ) from SELECT/EXAMINE.
-	if c.enabled.Has(imap.CapCondStore) {
-		if data.HighestModSeq > 0 {
-			if err := c.writeHighestModSeq(data.HighestModSeq); err != nil {
-				return err
-			}
-		} else {
-			if err := c.writeNoModSeq(); err != nil {
-				return err
-			}
+	// QRESYNC SELECT (RFC 7162 §3.2): one "* VANISHED (EARLIER) <uids>" line
+	// carrying every UID expunged since the client's last known state.
+	if len(data.Vanished) > 0 {
+		if err := c.writeVanishedEarlier(data.Vanished); err != nil {
+			return err
+		}
+	}
+	if data.List != nil {
+		if err := c.writeList(data.List); err != nil {
+			return err
 		}
 	}
 
@@ -202,4 +229,78 @@ func (c *Conn) writeNoModSeq() error {
 	enc.Special('[').Atom("NOMODSEQ").Special(']')
 	enc.SP().Text("Mailbox does not support modification sequences")
 	return enc.CRLF()
+}
+
+// writeVanishedEarlier writes one "* VANISHED (EARLIER) <uids>" line listing
+// the UIDs the client has lost (during a QRESYNC SELECT, RFC 7162 §3.2).
+func (c *Conn) writeVanishedEarlier(uids imap.UIDSet) error {
+	enc := newResponseEncoder(c)
+	defer enc.end()
+	enc.Atom("*").SP().Atom("VANISHED").SP()
+	enc.Special('(').Atom("EARLIER").Special(')')
+	enc.SP().NumSet(uids)
+	return enc.CRLF()
+}
+
+// readSelectModifiers parses the parenthesised list of select-params that may
+// follow the mailbox name. CONDSTORE (RFC 7162 §3.1.8) and QRESYNC (§3.2)
+// are supported.
+func readSelectModifiers(dec *imapwire.Decoder, options *imap.SelectOptions) error {
+	return dec.ExpectList(func() error {
+		var name string
+		if !dec.ExpectAtom(&name) {
+			return dec.Err()
+		}
+		switch strings.ToUpper(name) {
+		case "CONDSTORE":
+			options.CondStore = true
+		case "QRESYNC":
+			q, err := readQResyncParams(dec)
+			if err != nil {
+				return err
+			}
+			options.QResync = q
+		default:
+			return newClientBugError("unknown SELECT modifier")
+		}
+		return nil
+	})
+}
+
+// readQResyncParams parses
+//
+//	QRESYNC "(" uidvalidity SP mod-sequence-value [SP known-uids] ")"
+//
+// per RFC 7162 §3.2. The optional reconciliation pair
+// "(known-sequence-set SP known-uid-set)" the spec also describes is an
+// advanced cache optimisation rare in the wild; it is accepted and discarded.
+func readQResyncParams(dec *imapwire.Decoder) (*imap.QResyncOptions, error) {
+	if !dec.ExpectSP() || !dec.ExpectSpecial('(') {
+		return nil, dec.Err()
+	}
+	q := &imap.QResyncOptions{}
+	if !dec.ExpectNumber(&q.UIDValidity) || !dec.ExpectSP() || !dec.ExpectModSeq(&q.ModSeq) {
+		return nil, dec.Err()
+	}
+	if dec.SP() {
+		// Either the "(seqset uidset)" reconciliation pair OR a plain UID set.
+		if dec.Special('(') {
+			var (
+				dummySeq imap.NumSet
+				dummyUID imap.UIDSet
+			)
+			if !dec.ExpectNumSet(imapwire.NumKindSeq, &dummySeq) ||
+				!dec.ExpectSP() || !dec.ExpectUIDSet(&dummyUID) || !dec.ExpectSpecial(')') {
+				return nil, dec.Err()
+			}
+		} else {
+			if !dec.ExpectUIDSet(&q.KnownUIDs) {
+				return nil, dec.Err()
+			}
+		}
+	}
+	if !dec.ExpectSpecial(')') {
+		return nil, dec.Err()
+	}
+	return q, nil
 }
