@@ -91,6 +91,15 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 		return err
 	}
 
+	// RFC 7162 §3.2.5: VANISHED is a QRESYNC modifier, and QRESYNC has to have
+	// been enabled — the same rule SELECT's QRESYNC parameter follows, for the
+	// same reason (see select.go).
+	if options.Vanished && !c.enabled.Has(imap.CapQResync) {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeBad,
+			Text: "VANISHED FETCH modifier requires ENABLE QRESYNC first",
+		}
+	}
 	// RFC 7162 §3.2.10: VANISHED only operates on UIDs.
 	if options.Vanished && numKind != NumKindUID {
 		return &imap.Error{

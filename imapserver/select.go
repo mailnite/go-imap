@@ -29,9 +29,30 @@ func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) er
 		return err
 	}
 
-	// RFC 7162 §3.1.8: SELECT/EXAMINE (CONDSTORE) is a CONDSTORE-enabling
-	// command in its own right (Apple clients often use it without ENABLE);
-	// the QRESYNC parameter implies CONDSTORE semantics too.
+	/*
+		RFC 7162 draws a deliberate line between the two parameters, and this
+		server has to draw it too.
+
+		SELECT/EXAMINE (CONDSTORE) is a CONDSTORE-ENABLING COMMAND in its own
+		right (§3.1.8) — no ENABLE needed, which is what Apple clients rely on.
+		QRESYNC is not: §3.2.5 requires the client to have issued ENABLE QRESYNC
+		first, and a server that accepts the parameter without it MUST answer
+		BAD.
+
+		That is not pedantry about a handshake. Enabling QRESYNC changes what the
+		server may send unilaterally for the rest of the session — VANISHED
+		instead of EXPUNGE, among others — so a client that never enabled it is a
+		client that does not expect those responses and may not be able to parse
+		them. Accepting the parameter anyway means answering a resynchronization
+		request in a dialect the client did not agree to speak, which desynchronizes
+		exactly the client that was asking to be synchronized.
+	*/
+	if options.QResync != nil && !c.enabled.Has(imap.CapQResync) {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeBad,
+			Text: "QRESYNC parameter requires ENABLE QRESYNC first",
+		}
+	}
 	if (options.CondStore || options.QResync != nil) && c.server.options.caps().Has(imap.CapCondStore) {
 		c.mutex.Lock()
 		c.enabled[imap.CapCondStore] = struct{}{}
